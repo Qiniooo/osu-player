@@ -75,27 +75,33 @@ type Game struct {
 	fontSmall font.Face
 	fontLarge font.Face
 
-	bgImg   *ebiten.Image
-	bgOpt   *ebiten.DrawImageOptions
-	showDbg bool
+	// backgroundImage is the pre-rendered background image.
+	backgroundImage *ebiten.Image
+	// backgroundImageOpts are the options for drawing the background image.
+	backgroundImageOpts *ebiten.DrawImageOptions
+	// showDebugInfo indicates whether to show debug information on screen.
+	showDebugInfo bool
 
-	beatmaps []*osu.Beatmap
-	selIdx   int
-	oszPath  string
+	// loadedBeatmaps holds all beatmaps loaded from the .osz file.
+	loadedBeatmaps []*osu.Beatmap
+	// selectedBeatmapIndex is the index of the currently selected beatmap.
+	selectedBeatmapIndex int
+	// oszFilePath is the path to the loaded .osz file.
+	oszFilePath string
 
-	// Scroll speed tier
-	scrollTier int
+	// currentScrollTier controls the scroll speed of notes.
+	currentScrollTier int
 
-	// Pre-rendered images
-	trackImg     *ebiten.Image
-	judgeImg     *ebiten.Image
-	judgeGlowImg *ebiten.Image
-	noteImg      *ebiten.Image
-	missedImg    *ebiten.Image
-	progressBg   *ebiten.Image
-	progressFill *ebiten.Image
-	colWidth     int
-	keyCount     int
+	// Pre-rendered images for various game elements to optimize drawing.
+	trackImage            *ebiten.Image
+	judgeLineImage        *ebiten.Image
+	judgeLineGlowImage    *ebiten.Image
+	noteSprite            *ebiten.Image
+	missedNoteSprite      *ebiten.Image
+	progressBarBackground *ebiten.Image
+	progressBarFill       *ebiten.Image
+	columnWidth           int
+	keyCountInBeatmap     int
 }
 
 type NoteAnim struct {
@@ -107,13 +113,16 @@ type NoteAnim struct {
 
 func NewGame(oszPath string) (*Game, error) {
 	g := &Game{
-		status:     StatusStopped,
-		speed:      1.0,
-		volume:     1.0,
-		oszPath:    oszPath,
-		scrollTier: scrollTierDefault,
-		oszLoader:  osu.NewOszLoader("extracted"),
+		status:            StatusStopped,
+		speed:             1.0,
+		volume:            1.0,
+		oszFilePath:       oszPath,
+		currentScrollTier: scrollTierDefault,
+		oszLoader:         osu.NewOszLoader("extracted"),
 	}
+
+	// Initialize audio context and player once at start
+	g.initAudio()
 
 	g.loadFont()
 	if err := g.loadOsz(oszPath); err != nil {
@@ -129,6 +138,7 @@ func (g *Game) loadFont() {
 		"C:\\Windows\\Fonts\\msyh.ttc",
 		"C:\\Windows\\Fonts\\arial.ttf",
 	}
+	var loaded bool
 	for _, p := range paths {
 		data, err := os.ReadFile(p)
 		if err != nil {
@@ -141,7 +151,11 @@ func (g *Game) loadFont() {
 		g.fontLarge, _ = opentype.NewFace(tt, &opentype.FaceOptions{Size: 22, DPI: 72, Hinting: font.HintingFull})
 		g.font, _ = opentype.NewFace(tt, &opentype.FaceOptions{Size: 16, DPI: 72, Hinting: font.HintingFull})
 		g.fontSmall, _ = opentype.NewFace(tt, &opentype.FaceOptions{Size: 13, DPI: 72, Hinting: font.HintingFull})
-		return
+		loaded = true
+		break
+	}
+	if !loaded {
+		fmt.Println("Warning: Could not load any system ttf fonts. UI text may not display.")
 	}
 }
 
@@ -151,8 +165,8 @@ func (g *Game) loadOsz(path string) error {
 		return err
 	}
 	g.loadResult = res
-	g.beatmaps = res.Beatmaps
-	if len(g.beatmaps) > 0 {
+	g.loadedBeatmaps = res.Beatmaps
+	if len(g.loadedBeatmaps) > 0 {
 		g.selectBeatmap(0)
 	}
 	if res.BgImagePath != "" {
@@ -162,15 +176,15 @@ func (g *Game) loadOsz(path string) error {
 }
 
 func (g *Game) selectBeatmap(idx int) {
-	if idx < 0 || idx >= len(g.beatmaps) {
+	if idx < 0 || idx >= len(g.loadedBeatmaps) {
 		return
 	}
 
 	// Stop current playback first
 	g.Stop()
 
-	g.selIdx = idx
-	g.beatmap = g.beatmaps[idx]
+	g.selectedBeatmapIndex = idx
+	g.beatmap = g.loadedBeatmaps[idx]
 
 	g.notes = make([]NoteAnim, len(g.beatmap.HitObjects))
 	for i := range g.beatmap.HitObjects {
@@ -180,7 +194,6 @@ func (g *Game) selectBeatmap(idx int) {
 	g.preRender()
 
 	if g.loadResult != nil {
-		g.initAudio()
 		audioPath := g.findAudioPath()
 		if audioPath != "" && g.audioPl != nil {
 			if err := g.audioPl.Load(audioPath); err != nil {
@@ -196,69 +209,70 @@ func (g *Game) preRender() {
 		return
 	}
 
-	g.keyCount = g.beatmap.GetKeyCount()
-	g.colWidth = playFieldWidth / g.keyCount
+	g.keyCountInBeatmap = g.beatmap.GetKeyCount()
+	g.columnWidth = playFieldWidth / g.keyCountInBeatmap
 
 	// Track background
-	g.trackImg = ebiten.NewImage(playFieldWidth, playFieldHeight)
-	g.trackImg.Fill(clrTrack)
+	g.trackImage = ebiten.NewImage(playFieldWidth, playFieldHeight)
+	g.trackImage.Fill(clrTrack)
 
 	// Column dividers
-	for i := 1; i < g.keyCount; i++ {
-		x := i * g.colWidth
+	for i := 1; i < g.keyCountInBeatmap; i++ {
+		x := i * g.columnWidth
 		colImg := ebiten.NewImage(1, playFieldHeight)
 		colImg.Fill(clrColumn)
 		op := &ebiten.DrawImageOptions{}
 		op.GeoM.Translate(float64(x), 0)
-		g.trackImg.DrawImage(colImg, op)
+		g.trackImage.DrawImage(colImg, op)
 	}
 
 	// Judge line
-	g.judgeImg = ebiten.NewImage(playFieldWidth, 2)
-	g.judgeImg.Fill(clrJudge)
-	g.judgeGlowImg = ebiten.NewImage(playFieldWidth, 4)
-	g.judgeGlowImg.Fill(clrJudgeGlow)
+	g.judgeLineImage = ebiten.NewImage(playFieldWidth, 2)
+	g.judgeLineImage.Fill(clrJudge)
+	g.judgeLineGlowImage = ebiten.NewImage(playFieldWidth, 4)
+	g.judgeLineGlowImage.Fill(clrJudgeGlow)
 
 	// Note image
-	nw := g.colWidth - noteGap*2
+	nw := g.columnWidth - noteGap*2
 	if nw < 4 {
 		nw = 4
 	}
-	g.noteImg = ebiten.NewImage(nw, noteHeight)
-	g.noteImg.Fill(clrNote)
+	g.noteSprite = ebiten.NewImage(nw, noteHeight)
+	g.noteSprite.Fill(clrNote)
 
-	g.missedImg = ebiten.NewImage(nw, noteHeight)
-	g.missedImg.Fill(clrMissed)
+	g.missedNoteSprite = ebiten.NewImage(nw, noteHeight)
+	g.missedNoteSprite.Fill(clrMissed)
 
 	// Progress bar
-	g.progressBg = ebiten.NewImage(260, 6)
-	g.progressBg.Fill(clrProgressBg)
-	g.progressFill = ebiten.NewImage(260, 6)
-	g.progressFill.Fill(clrProgress)
+	g.progressBarBackground = ebiten.NewImage(260, 6)
+	g.progressBarBackground.Fill(clrProgressBg)
+	g.progressBarFill = ebiten.NewImage(260, 6)
+	g.progressBarFill.Fill(clrProgress)
 }
 
+// loadBg loads the background image from the given path and sets up drawing options.
 func (g *Game) loadBg(path string) {
 	f, err := os.Open(path)
 	if err != nil {
-		return
+		return // Log this error instead of silently returning
 	}
 	defer f.Close()
 	img, _, err := image.Decode(f)
 	if err != nil {
-		return
+		return // Log this error instead of silently returning
 	}
-	g.bgImg = ebiten.NewImageFromImage(img)
+	g.backgroundImage = ebiten.NewImageFromImage(img)
 
-	w, h := g.bgImg.Bounds().Dx(), g.bgImg.Bounds().Dy()
+	w, h := g.backgroundImage.Bounds().Dx(), g.backgroundImage.Bounds().Dy()
 	sx := float64(screenWidth) / float64(w)
 	sy := float64(screenHeight) / float64(h)
 	s := sx
 	if sy > s {
 		s = sy
 	}
-	g.bgOpt = &ebiten.DrawImageOptions{}
-	g.bgOpt.ColorM.Scale(0.25, 0.25, 0.3, 0.35)
-	g.bgOpt.GeoM.Scale(s, s)
+	g.backgroundImageOpts = &ebiten.DrawImageOptions{}
+	g.backgroundImageOpts.ColorM.Scale(0.25, 0.25, 0.3, 0.35)
+	g.backgroundImageOpts.GeoM.Scale(s, s)
 }
 
 func (g *Game) initAudio() {
@@ -286,13 +300,13 @@ func (g *Game) findAudioPath() string {
 	return g.loadResult.AudioPath
 }
 
-// getScrollSpeed returns the current scroll speed in px/s
+// getScrollSpeed returns the current scroll speed in px/s based on the current scroll tier.
 func (g *Game) getScrollSpeed() float64 {
-	return scrollTierMin + float64(g.scrollTier)*scrollTierStep
+	return scrollTierMin + float64(g.currentScrollTier)*scrollTierStep
 }
 
+// Update updates the game state.
 func (g *Game) Update() error {
-	g.initAudio()
 	g.handleInput()
 	if g.status == StatusPlaying {
 		g.updateNotes()
@@ -321,13 +335,13 @@ func (g *Game) handleInput() {
 		g.SetSpeed(1.0)
 	}
 	if inpututil.IsKeyJustPressed(ebiten.KeyLeft) {
-		g.selectBeatmap(g.selIdx - 1)
+		g.selectBeatmap(g.selectedBeatmapIndex - 1)
 	}
 	if inpututil.IsKeyJustPressed(ebiten.KeyRight) {
-		g.selectBeatmap(g.selIdx + 1)
+		g.selectBeatmap(g.selectedBeatmapIndex + 1)
 	}
 	if inpututil.IsKeyJustPressed(ebiten.KeyF1) {
-		g.showDbg = !g.showDbg
+		g.showDebugInfo = !g.showDebugInfo
 	}
 	if inpututil.IsKeyJustPressed(ebiten.KeyUp) {
 		g.Seek(g.GetPosition() + 5)
@@ -337,21 +351,23 @@ func (g *Game) handleInput() {
 	}
 
 	// Scroll speed tier adjustment with [ and ]
+	// Scroll speed tier adjustment with [ and ]
 	if inpututil.IsKeyJustPressed(ebiten.KeyLeftBracket) {
-		g.scrollTier--
-		if g.scrollTier < 0 {
-			g.scrollTier = 0
+		g.currentScrollTier--
+		if g.currentScrollTier < 0 {
+			g.currentScrollTier = 0
 		}
 	}
 	if inpututil.IsKeyJustPressed(ebiten.KeyRightBracket) {
 		maxTier := int((scrollTierMax - scrollTierMin) / scrollTierStep)
-		g.scrollTier++
-		if g.scrollTier > maxTier {
-			g.scrollTier = maxTier
+		g.currentScrollTier++
+		if g.currentScrollTier > maxTier {
+			g.currentScrollTier = maxTier
 		}
 	}
 }
 
+// updateNotes checks and updates notes states (like checking missed notes).
 func (g *Game) updateNotes() {
 	ct := g.GetPosition() * 1000
 	for i := range g.notes {
@@ -360,7 +376,7 @@ func (g *Game) updateNotes() {
 			continue
 		}
 		// Note passes the judge line -> mark as missed
-		if ct >= float64(n.Obj.Time) {
+		if ct >= float64(n.Obj.HitTime) {
 			n.Missed = true
 		}
 	}
@@ -369,38 +385,40 @@ func (g *Game) updateNotes() {
 func (g *Game) Draw(screen *ebiten.Image) {
 	screen.Fill(clrBg)
 
-	if g.bgImg != nil && g.bgOpt != nil {
-		screen.DrawImage(g.bgImg, g.bgOpt)
+	if g.backgroundImage != nil && g.backgroundImageOpts != nil {
+		screen.DrawImage(g.backgroundImage, g.backgroundImageOpts)
 	}
 
 	g.drawField(screen)
 	g.drawNotes(screen)
 	g.drawUI(screen)
 
-	if g.showDbg {
+	if g.showDebugInfo {
 		g.drawDebug(screen)
 	}
 }
 
+// drawField draws the playfield elements like the track and judge line.
 func (g *Game) drawField(screen *ebiten.Image) {
-	if g.trackImg == nil {
+	if g.trackImage == nil {
 		return
 	}
 	op := &ebiten.DrawImageOptions{}
 	op.GeoM.Translate(playFieldX, playFieldY)
-	screen.DrawImage(g.trackImg, op)
+	screen.DrawImage(g.trackImage, op)
 
 	jop := &ebiten.DrawImageOptions{}
 	jop.GeoM.Translate(playFieldX, judgeLineY)
-	screen.DrawImage(g.judgeImg, jop)
+	screen.DrawImage(g.judgeLineImage, jop)
 
 	jgop := &ebiten.DrawImageOptions{}
 	jgop.GeoM.Translate(playFieldX, judgeLineY-1)
-	screen.DrawImage(g.judgeGlowImg, jgop)
+	screen.DrawImage(g.judgeLineGlowImage, jgop)
 }
 
+// drawNotes draws the hit objects (notes and hold notes) on the screen.
 func (g *Game) drawNotes(screen *ebiten.Image) {
-	if g.beatmap == nil || g.noteImg == nil {
+	if g.beatmap == nil || g.noteSprite == nil {
 		return
 	}
 
@@ -412,7 +430,7 @@ func (g *Game) drawNotes(screen *ebiten.Image) {
 			continue
 		}
 
-		td := float64(n.Obj.Time) - ct
+		td := float64(n.Obj.HitTime) - ct
 		yOff := td * spd / 1000.0
 		ny := judgeLineY - int(yOff)
 
@@ -426,17 +444,17 @@ func (g *Game) drawNotes(screen *ebiten.Image) {
 			continue
 		}
 
-		nx := playFieldX + n.Obj.Column*g.colWidth + noteGap
+		nx := playFieldX + n.Obj.Column*g.columnWidth + noteGap
 
 		if n.Obj.IsHold {
 			op := &ebiten.DrawImageOptions{}
 			op.GeoM.Translate(float64(nx), float64(ny))
-			screen.DrawImage(g.noteImg, op)
+			screen.DrawImage(g.noteSprite, op)
 
-			hd := float64(n.Obj.HoldEndTime) - float64(n.Obj.Time)
+			hd := float64(n.Obj.HoldReleaseTime) - float64(n.Obj.HitTime)
 			hh := int(hd * spd / 1000.0)
 			if hh > 0 {
-				bw := g.colWidth - noteGap*2 - 8
+				bw := g.columnWidth - noteGap*2 - 8
 				if bw < 2 {
 					bw = 2
 				}
@@ -449,61 +467,63 @@ func (g *Game) drawNotes(screen *ebiten.Image) {
 		} else {
 			op := &ebiten.DrawImageOptions{}
 			op.GeoM.Translate(float64(nx), float64(ny))
-			screen.DrawImage(g.noteImg, op)
+			screen.DrawImage(g.noteSprite, op)
 		}
 	}
 }
 
+// drawUI draws the user interface elements.
 func (g *Game) drawUI(screen *ebiten.Image) {
 	if g.beatmap == nil {
 		return
 	}
 
-	ux := 500
+	ux := 500 // UI X offset
 
 	title := fmt.Sprintf("%s - %s", g.beatmap.Artist, g.beatmap.Title)
-	ver := fmt.Sprintf("[%s] %dK", g.beatmap.Version, g.keyCount)
+	versionText := fmt.Sprintf("[%s] %dK", g.beatmap.Version, g.keyCountInBeatmap)
 
 	if g.fontLarge != nil {
 		text.Draw(screen, title, g.fontLarge, ux, 70, clrText)
 	}
 	if g.font != nil {
-		text.Draw(screen, ver, g.font, ux, 95, clrAccent)
+		text.Draw(screen, versionText, g.font, ux, 95, clrAccent)
 	}
 
-	if len(g.beatmaps) > 1 && g.fontSmall != nil {
-		sel := fmt.Sprintf("< %d / %d >", g.selIdx+1, len(g.beatmaps))
-		text.Draw(screen, sel, g.fontSmall, ux, 118, clrTextDim)
+	if len(g.loadedBeatmaps) > 1 && g.fontSmall != nil {
+		selectionText := fmt.Sprintf("< %d / %d >", g.selectedBeatmapIndex+1, len(g.loadedBeatmaps))
+		text.Draw(screen, selectionText, g.fontSmall, ux, 118, clrTextDim)
 	}
 
 	// Progress bar
-	pbx, pby := ux, 140
-	if g.progressBg != nil {
+	progressBarX, progressBarY := ux, 140
+	if g.progressBarBackground != nil {
 		op := &ebiten.DrawImageOptions{}
-		op.GeoM.Translate(float64(pbx), float64(pby))
-		screen.DrawImage(g.progressBg, op)
+		op.GeoM.Translate(float64(progressBarX), float64(progressBarY))
+		screen.DrawImage(g.progressBarBackground, op)
 	}
 
-	pos := g.GetPosition()
-	dur := g.GetDuration()
-	if dur > 0 && g.progressFill != nil {
-		p := pos / dur
-		if p > 0.01 {
-			cw := int(float64(260) * p)
-			if cw > 260 {
-				cw = 260
+	currentPosition := g.GetPosition()
+	totalDuration := g.GetDuration()
+	if totalDuration > 0 && g.progressBarFill != nil {
+		progressRatio := currentPosition / totalDuration
+		if progressRatio > 0.01 {
+			currentWidth := int(float64(260) * progressRatio)
+			if currentWidth > 260 {
+				currentWidth = 260
 			}
-			part := ebiten.NewImage(cw, 6)
-			part.Fill(clrProgress)
+
+			// Optimize: Sub-image rather than creating a new image on every frame to avoid high GC pressure.
+			part := g.progressBarFill.SubImage(image.Rect(0, 0, currentWidth, 6)).(*ebiten.Image)
 			op := &ebiten.DrawImageOptions{}
-			op.GeoM.Translate(float64(pbx), float64(pby))
+			op.GeoM.Translate(float64(progressBarX), float64(progressBarY))
 			screen.DrawImage(part, op)
 		}
 	}
 
 	if g.fontSmall != nil {
-		t := fmt.Sprintf("%s / %s", fmtTime(pos), fmtTime(dur))
-		text.Draw(screen, t, g.fontSmall, pbx, pby+22, clrTextDim)
+		timeText := fmt.Sprintf("%s / %s", fmtTime(currentPosition), fmtTime(totalDuration))
+		text.Draw(screen, timeText, g.fontSmall, progressBarX, progressBarY+22, clrTextDim)
 	}
 
 	// Status
@@ -529,11 +549,11 @@ func (g *Game) drawUI(screen *ebiten.Image) {
 	// Scroll speed
 	scrollVal := g.getScrollSpeed()
 	if g.fontSmall != nil {
-		text.Draw(screen, fmt.Sprintf("Scroll: %.0f px/s [Tier %d]", scrollVal, g.scrollTier), g.fontSmall, ux, 235, clrTextDim)
+		text.Draw(screen, fmt.Sprintf("Scroll: %.0f px/s [Tier %d]", scrollVal, g.currentScrollTier), g.fontSmall, ux, 235, clrTextDim)
 	}
 
-	// Controls
-	ctrls := []string{
+	// Controls information for the user.
+	controlsInfo := []string{
 		"Space  Play / Pause",
 		"+ / -  Speed",
 		"0      Reset Speed",
@@ -543,29 +563,30 @@ func (g *Game) drawUI(screen *ebiten.Image) {
 		"Esc    Stop",
 		"F1     Debug",
 	}
-	sy := screenHeight - 30 - len(ctrls)*18
-	for i, c := range ctrls {
+	sy := screenHeight - 30 - len(controlsInfo)*18
+	for i, c := range controlsInfo {
 		if g.fontSmall != nil {
 			text.Draw(screen, c, g.fontSmall, ux, sy+i*18, clrTextDim)
 		}
 	}
 }
 
+// drawDebug draws debug information on the screen if showDebugInfo is true.
 func (g *Game) drawDebug(screen *ebiten.Image) {
 	if g.fontSmall == nil {
 		return
 	}
-	info := []string{
+	debugInfo := []string{
 		fmt.Sprintf("FPS: %.1f", ebiten.ActualFPS()),
 		fmt.Sprintf("TPS: %.1f", ebiten.ActualTPS()),
 		fmt.Sprintf("Notes: %d", len(g.notes)),
 		fmt.Sprintf("Pos: %.2fs", g.GetPosition()),
 		fmt.Sprintf("Dur: %.2fs", g.GetDuration()),
 		fmt.Sprintf("Speed: %.2f", g.speed),
-		fmt.Sprintf("Scroll: %.0f (Tier %d)", g.getScrollSpeed(), g.scrollTier),
+		fmt.Sprintf("Scroll: %.0f (Tier %d)", g.getScrollSpeed(), g.currentScrollTier),
 	}
-	for i, s := range info {
-		text.Draw(screen, s, g.fontSmall, 10, screenHeight-20-18*(len(info)-1-i), clrDebug)
+	for i, s := range debugInfo {
+		text.Draw(screen, s, g.fontSmall, 10, screenHeight-20-18*(len(debugInfo)-1-i), clrDebug)
 	}
 }
 

@@ -20,7 +20,7 @@ type Beatmap struct {
 
 	// Difficulty
 	HPDrainRate       float64
-	CircleSize        float64 // In mania mode, this is the number of keys
+	KeyCount          int // In mania mode, CircleSize represents the number of keys
 	OverallDifficulty float64
 	ApproachRate      float64
 
@@ -48,20 +48,20 @@ type TimingPoint struct {
 
 // HitObject represents a hit object in osu!mania
 type HitObject struct {
-	X           int // X position (determines column)
-	Y           int // Y position
-	Time        int // Hit time in milliseconds
-	Type        int // 1=normal, 5=head of hold note, 6=tail of hold note
-	HitSound    int
-	EndTime     int  // For hold notes (long notes), the end time
-	Column      int  // Calculated column index (0-based)
-	IsHold      bool // Whether this is a hold/long note
-	HoldEndTime int  // End time for hold notes
+	X               int // X position (determines column)
+	Y               int // Y position
+	HitTime         int // Hit time in milliseconds
+	Type            int // 1=normal, 5=head of hold note, 6=tail of hold note
+	HitSound        int
+	HitEndTime      int  // For hold notes (long notes), the end time
+	Column          int  // Calculated column index (0-based)
+	IsHold          bool // Whether this is a hold/long note
+	HoldReleaseTime int  // End time (release time) for hold notes
 }
 
 // GetKeyCount returns the number of keys for this mania beatmap
 func (b *Beatmap) GetKeyCount() int {
-	keys := int(b.CircleSize)
+	keys := b.KeyCount
 	if keys < 1 {
 		keys = 4 // default to 4K
 	}

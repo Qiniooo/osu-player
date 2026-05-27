@@ -124,7 +124,8 @@ func parseDifficulty(b *Beatmap, line string) {
 	case "HPDrainRate":
 		b.HPDrainRate, _ = strconv.ParseFloat(value, 64)
 	case "CircleSize":
-		b.CircleSize, _ = strconv.ParseFloat(value, 64)
+		val, _ := strconv.ParseFloat(value, 64)
+		b.KeyCount = int(val)
 	case "OverallDifficulty":
 		b.OverallDifficulty, _ = strconv.ParseFloat(value, 64)
 	case "ApproachRate":
@@ -173,7 +174,7 @@ func parseHitObject(b *Beatmap, line string) {
 	h := HitObject{}
 	h.X, _ = strconv.Atoi(strings.TrimSpace(parts[0]))
 	h.Y, _ = strconv.Atoi(strings.TrimSpace(parts[1]))
-	h.Time, _ = strconv.Atoi(strings.TrimSpace(parts[2]))
+	h.HitTime, _ = strconv.Atoi(strings.TrimSpace(parts[2]))
 	h.Type, _ = strconv.Atoi(strings.TrimSpace(parts[3]))
 	h.HitSound, _ = strconv.Atoi(strings.TrimSpace(parts[4]))
 
@@ -186,7 +187,8 @@ func parseHitObject(b *Beatmap, line string) {
 			if len(extras) >= 1 {
 				endTime, err := strconv.Atoi(strings.TrimSpace(extras[0]))
 				if err == nil {
-					h.HoldEndTime = endTime
+					h.HoldReleaseTime = endTime
+					h.HitEndTime = endTime
 				}
 			}
 		}
