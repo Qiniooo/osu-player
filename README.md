@@ -7,23 +7,35 @@
 - 加载并播放 `.osz` 谱面文件
 - 支持多难度切换（← / → 键）
 - 播放/暂停（Space 键）
-- 速度调节（+ / - 键，0 重置）
 - 滚动速度调节（[ / ] 键，13 档）
+- Seek 前后跳转（↑ / ↓ 键，正负 5 秒）
+- 回到开头（Esc 键）
 - 进度条显示
 - 调试信息（F1 键）
 
-## 使用方法
+## 环境要求
+
+- Go 1.22 或更高版本
+- Linux 构建需要的系统库：X11、GL 与 ALSA 开发包。Debian/Ubuntu 可运行：
 
 ```bash
-# 直接运行（使用默认谱面）
+sudo apt-get install libgl1-mesa-dev xorg-dev libasound2-dev
+```
+
+## 使用方法
+
+无参数运行时扫描当前目录的 `.osz` 文件（按文件名排序取第一个）；也可传入参数指定谱面文件。
+
+```bash
+# 直接运行（扫描当前目录的 .osz，或使用参数指定谱面）
 go run main.go
 
 # 指定谱面文件
 go run main.go your_beatmap.osz
 
 # 编译后运行
-go build -o osu-player.exe
-./osu-player.exe your_beatmap.osz
+go build -o osu-player .
+./osu-player your_beatmap.osz
 ```
 
 ### 快捷键
@@ -31,17 +43,15 @@ go build -o osu-player.exe
 | 按键 | 功能 |
 |------|------|
 | Space | 播放 / 暂停 |
-| + / - | 调节播放速度 |
-| 0 | 重置速度为 1.0x |
-| [ / ] | 调节滚动速度（13 档） |
-| ↑ / ↓ | 快进 / 快退 5 秒 |
+| [ / ] | 调节流速（滚动速度，13 档） |
+| ↑ / ↓ | Seek 正负 5 秒 |
 | ← / → | 切换难度 |
-| Esc | 停止 |
+| Esc | 回到开头 |
 | F1 | 显示调试信息 |
 
 ## 技术栈
 
-- **语言**: Go
+- **语言**: Go 1.22 或更高
 - **GUI 框架**: [Ebitengine v2](https://github.com/hajimehoshi/ebiten)（开源，Go 原生 2D 游戏引擎）
 - **音频**: Ebitengine 内置音频库（mp3/wav/ogg 解码）
 - **字体渲染**: [golang.org/x/image/font](https://pkg.go.dev/golang.org/x/image/font)
@@ -54,7 +64,7 @@ go build -o osu-player.exe
 
 ## 许可证
 
-本项目采用 GPLv3 许可证。
+本项目采用 GPLv3 许可证，见 `LICENSE`。
 
 ## 致谢
 

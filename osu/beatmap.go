@@ -51,9 +51,8 @@ type HitObject struct {
 	X           int // X position (determines column)
 	Y           int // Y position
 	Time        int // Hit time in milliseconds
-	Type        int // 1=normal, 5=head of hold note, 6=tail of hold note
+	Type        int // Bitfield; bit 128 set = hold/long note head in mania
 	HitSound    int
-	EndTime     int  // For hold notes (long notes), the end time
 	Column      int  // Calculated column index (0-based)
 	IsHold      bool // Whether this is a hold/long note
 	HoldEndTime int  // End time for hold notes
@@ -70,10 +69,19 @@ func (b *Beatmap) GetKeyCount() int {
 
 // GetColumn calculates which column a hit object belongs to
 func (h *HitObject) GetColumn(keyCount int) int {
+	if keyCount < 1 {
+		return 0
+	}
 	// In osu!mania, the X position determines the column
 	// The play field is 512 pixels wide, divided into keyCount columns
 	columnWidth := 512 / keyCount
+	if columnWidth < 1 {
+		columnWidth = 1
+	}
 	col := h.X / columnWidth
+	if col < 0 {
+		col = 0
+	}
 	if col >= keyCount {
 		col = keyCount - 1
 	}

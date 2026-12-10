@@ -18,10 +18,17 @@ func ParseBeatmapFile(filepath string) (*Beatmap, error) {
 
 	beatmap := &Beatmap{}
 	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	var currentSection string
+	firstLine := true
 
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		rawLine := scanner.Text()
+		if firstLine {
+			rawLine = strings.TrimPrefix(rawLine, "\ufeff")
+			firstLine = false
+		}
+		line := strings.TrimSpace(rawLine)
 
 		// Skip empty lines and comments
 		if line == "" || strings.HasPrefix(line, "//") {
@@ -35,19 +42,23 @@ func ParseBeatmapFile(filepath string) (*Beatmap, error) {
 		}
 
 		// Parse based on current section
+		var parseErr error
 		switch currentSection {
 		case "General":
-			parseGeneral(beatmap, line)
+			parseErr = parseGeneral(beatmap, line)
 		case "Metadata":
 			parseMetadata(beatmap, line)
 		case "Difficulty":
-			parseDifficulty(beatmap, line)
+			parseErr = parseDifficulty(beatmap, line)
 		case "Events":
 			parseEvents(beatmap, line)
 		case "TimingPoints":
-			parseTimingPoint(beatmap, line)
+			parseErr = parseTimingPoint(beatmap, line)
 		case "HitObjects":
-			parseHitObject(beatmap, line)
+			parseErr = parseHitObject(beatmap, line)
+		}
+		if parseErr != nil {
+			return nil, parseErr
 		}
 	}
 
@@ -64,10 +75,10 @@ func ParseBeatmapFile(filepath string) (*Beatmap, error) {
 	return beatmap, nil
 }
 
-func parseGeneral(b *Beatmap, line string) {
+func parseGeneral(b *Beatmap, line string) error {
 	parts := strings.SplitN(line, ":", 2)
 	if len(parts) != 2 {
-		return
+		return nil
 	}
 	key := strings.TrimSpace(parts[0])
 	value := strings.TrimSpace(parts[1])
@@ -80,8 +91,13 @@ func parseGeneral(b *Beatmap, line string) {
 	case "PreviewTime":
 		b.PreviewTime, _ = strconv.Atoi(value)
 	case "Mode":
-		b.Mode, _ = strconv.Atoi(value)
+		mode, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("invalid Mode %q: %w", value, err)
+		}
+		b.Mode = mode
 	}
+	return nil
 }
 
 func parseMetadata(b *Beatmap, line string) {
@@ -112,10 +128,10 @@ func parseMetadata(b *Beatmap, line string) {
 	}
 }
 
-func parseDifficulty(b *Beatmap, line string) {
+func parseDifficulty(b *Beatmap, line string) error {
 	parts := strings.SplitN(line, ":", 2)
 	if len(parts) != 2 {
-		return
+		return nil
 	}
 	key := strings.TrimSpace(parts[0])
 	value := strings.TrimSpace(parts[1])
@@ -124,73 +140,131 @@ func parseDifficulty(b *Beatmap, line string) {
 	case "HPDrainRate":
 		b.HPDrainRate, _ = strconv.ParseFloat(value, 64)
 	case "CircleSize":
-		b.CircleSize, _ = strconv.ParseFloat(value, 64)
+		circleSize, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			return fmt.Errorf("invalid CircleSize %q: %w", value, err)
+		}
+		b.CircleSize = circleSize
 	case "OverallDifficulty":
 		b.OverallDifficulty, _ = strconv.ParseFloat(value, 64)
 	case "ApproachRate":
 		b.ApproachRate, _ = strconv.ParseFloat(value, 64)
 	}
+	return nil
 }
 
 func parseEvents(b *Beatmap, line string) {
-	// Events format: 0,0,"filename.jpg",0,0
-	parts := strings.Split(line, ",")
-	if len(parts) >= 3 {
-		// Background event
-		bgFile := strings.Trim(parts[2], "\"")
-		if bgFile != "" {
-			b.BackgroundImage = bgFile
+	// Events format: type,starttime,filename,...
+	// Only type 0,0 is a background event.
+	parts := strings.SplitN(line, ",", 3)
+	if len(parts) < 3 {
+		return
+	}
+	if strings.TrimSpace(parts[0]) != "0" || strings.TrimSpace(parts[1]) != "0" {
+		return
+	}
+
+	rest := strings.TrimSpace(parts[2])
+	var bgFile string
+	if strings.HasPrefix(rest, "\"") {
+		if end := strings.Index(rest[1:], "\""); end >= 0 {
+			bgFile = rest[1 : 1+end]
+		} else {
+			bgFile = strings.Trim(rest, "\"")
 		}
+	} else {
+		bgFile = strings.TrimSpace(strings.SplitN(rest, ",", 2)[0])
+	}
+	if bgFile != "" {
+		b.BackgroundImage = bgFile
 	}
 }
 
-func parseTimingPoint(b *Beatmap, line string) {
+func parseTimingPoint(b *Beatmap, line string) error {
 	parts := strings.Split(line, ",")
-	if len(parts) < 8 {
-		return
+	if len(parts) < 2 {
+		return nil
 	}
 
 	tp := TimingPoint{}
-	tp.Time, _ = strconv.Atoi(strings.TrimSpace(parts[0]))
-	tp.BeatLength, _ = strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
-	tp.Meter, _ = strconv.Atoi(strings.TrimSpace(parts[2]))
-	tp.SampleSet, _ = strconv.Atoi(strings.TrimSpace(parts[3]))
-	tp.SampleIndex, _ = strconv.Atoi(strings.TrimSpace(parts[4]))
-	tp.Volume, _ = strconv.Atoi(strings.TrimSpace(parts[5]))
-	uninherited, _ := strconv.Atoi(strings.TrimSpace(parts[6]))
-	tp.Uninherited = uninherited == 1
-	tp.Effects, _ = strconv.Atoi(strings.TrimSpace(parts[7]))
+	timeVal, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil {
+		return fmt.Errorf("invalid TimingPoint time %q: %w", strings.TrimSpace(parts[0]), err)
+	}
+	tp.Time = timeVal
+	beatLength, err := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
+	if err != nil {
+		return fmt.Errorf("invalid TimingPoint beatLength %q: %w", strings.TrimSpace(parts[1]), err)
+	}
+	tp.BeatLength = beatLength
+	// Remaining fields are tolerant: missing/short lines keep zero values.
+	if len(parts) > 2 {
+		tp.Meter, _ = strconv.Atoi(strings.TrimSpace(parts[2]))
+	}
+	if len(parts) > 3 {
+		tp.SampleSet, _ = strconv.Atoi(strings.TrimSpace(parts[3]))
+	}
+	if len(parts) > 4 {
+		tp.SampleIndex, _ = strconv.Atoi(strings.TrimSpace(parts[4]))
+	}
+	if len(parts) > 5 {
+		tp.Volume, _ = strconv.Atoi(strings.TrimSpace(parts[5]))
+	}
+	if len(parts) > 6 {
+		uninherited, _ := strconv.Atoi(strings.TrimSpace(parts[6]))
+		tp.Uninherited = uninherited == 1
+	}
+	if len(parts) > 7 {
+		tp.Effects, _ = strconv.Atoi(strings.TrimSpace(parts[7]))
+	}
 
 	b.TimingPoints = append(b.TimingPoints, tp)
+	return nil
 }
 
-func parseHitObject(b *Beatmap, line string) {
+func parseHitObject(b *Beatmap, line string) error {
 	parts := strings.Split(line, ",")
 	if len(parts) < 5 {
-		return
+		return nil
 	}
 
 	h := HitObject{}
-	h.X, _ = strconv.Atoi(strings.TrimSpace(parts[0]))
-	h.Y, _ = strconv.Atoi(strings.TrimSpace(parts[1]))
-	h.Time, _ = strconv.Atoi(strings.TrimSpace(parts[2]))
-	h.Type, _ = strconv.Atoi(strings.TrimSpace(parts[3]))
+	x, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil {
+		return fmt.Errorf("invalid HitObject x %q: %w", strings.TrimSpace(parts[0]), err)
+	}
+	h.X = x
+	y, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err != nil {
+		return fmt.Errorf("invalid HitObject y %q: %w", strings.TrimSpace(parts[1]), err)
+	}
+	h.Y = y
+	timeVal, err := strconv.Atoi(strings.TrimSpace(parts[2]))
+	if err != nil {
+		return fmt.Errorf("invalid HitObject time %q: %w", strings.TrimSpace(parts[2]), err)
+	}
+	h.Time = timeVal
+	typ, err := strconv.Atoi(strings.TrimSpace(parts[3]))
+	if err != nil {
+		return fmt.Errorf("invalid HitObject type %q: %w", strings.TrimSpace(parts[3]), err)
+	}
+	h.Type = typ
 	h.HitSound, _ = strconv.Atoi(strings.TrimSpace(parts[4]))
 
-	// Check if it's a hold note (type includes 128 for long note head)
+	// Bit 128 of Type marks a mania hold/long note head.
 	if h.Type&128 != 0 {
 		h.IsHold = true
-		// Parse hold note end time from extras
-		if len(parts) >= 6 {
-			extras := strings.Split(parts[5], ":")
-			if len(extras) >= 1 {
-				endTime, err := strconv.Atoi(strings.TrimSpace(extras[0]))
-				if err == nil {
-					h.HoldEndTime = endTime
-				}
-			}
+		if len(parts) < 6 {
+			return fmt.Errorf("invalid HitObject hold end time: missing end time field in %q", line)
 		}
+		extras := strings.Split(parts[5], ":")
+		endTime, err := strconv.Atoi(strings.TrimSpace(extras[0]))
+		if err != nil {
+			return fmt.Errorf("invalid HitObject holdEndTime %q: %w", strings.TrimSpace(extras[0]), err)
+		}
+		h.HoldEndTime = endTime
 	}
 
 	b.HitObjects = append(b.HitObjects, h)
+	return nil
 }

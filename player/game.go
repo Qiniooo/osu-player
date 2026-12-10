@@ -4,18 +4,33 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	_ "image/jpeg"
+	_ "image/png"
+	"log"
 	"math"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/audio"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
 	"github.com/hajimehoshi/ebiten/v2/text"
 	"golang.org/x/image/font"
+	"golang.org/x/image/font/gofont/goregular"
 	"golang.org/x/image/font/opentype"
 
 	audio2 "osu-player/audio"
 	"osu-player/osu"
+)
+
+// PlayStatus is an alias for the audio package's playback status type.
+type PlayStatus = audio2.PlayStatus
+
+const (
+	StatusStopped = audio2.StatusStopped
+	StatusPlaying = audio2.StatusPlaying
+	StatusPaused  = audio2.StatusPaused
 )
 
 const (
@@ -47,11 +62,10 @@ var (
 	clrJudgeGlow  = color.RGBA{0xff, 0x6b, 0x9d, 0x18}
 	clrNote       = color.RGBA{0xff, 0x6b, 0x9d, 0xff}
 	clrHold       = color.RGBA{0xff, 0x6b, 0x9d, 0x55}
-	clrMissed     = color.RGBA{0x66, 0x66, 0x66, 0x66}
 	clrText       = color.RGBA{0xff, 0xff, 0xff, 0xff}
 	clrTextDim    = color.RGBA{0xaa, 0xaa, 0xcc, 0xff}
 	clrAccent     = color.RGBA{0xff, 0x6b, 0x9d, 0xff}
-	clrSpeed      = color.RGBA{0xff, 0xeb, 0x3b, 0xff}
+	clrPaused     = color.RGBA{0xff, 0xeb, 0x3b, 0xff}
 	clrProgressBg = color.RGBA{0x2a, 0x2a, 0x3e, 0xff}
 	clrProgress   = color.RGBA{0xff, 0x6b, 0x9d, 0xff}
 	clrDebug      = color.RGBA{0x00, 0xff, 0x88, 0xff}
@@ -66,10 +80,8 @@ type Game struct {
 	oszLoader  *osu.OszLoader
 
 	status PlayStatus
-	speed  float64
 	volume float64
-
-	notes []NoteAnim
+	closed bool
 
 	font      font.Face
 	fontSmall font.Face
@@ -91,24 +103,16 @@ type Game struct {
 	judgeImg     *ebiten.Image
 	judgeGlowImg *ebiten.Image
 	noteImg      *ebiten.Image
-	missedImg    *ebiten.Image
 	progressBg   *ebiten.Image
 	progressFill *ebiten.Image
+	solidImg     *ebiten.Image
 	colWidth     int
 	keyCount     int
-}
-
-type NoteAnim struct {
-	Obj    *osu.HitObject
-	Active bool
-	Hit    bool
-	Missed bool
 }
 
 func NewGame(oszPath string) (*Game, error) {
 	g := &Game{
 		status:     StatusStopped,
-		speed:      1.0,
 		volume:     1.0,
 		oszPath:    oszPath,
 		scrollTier: scrollTierDefault,
@@ -125,24 +129,85 @@ func NewGame(oszPath string) (*Game, error) {
 
 func (g *Game) loadFont() {
 	paths := []string{
-		"C:\\Windows\\Fonts\\NotoSansSC-VF.ttf",
-		"C:\\Windows\\Fonts\\msyh.ttc",
-		"C:\\Windows\\Fonts\\arial.ttf",
+		// Windows
+		`C:\Windows\Fonts\NotoSansSC-VF.ttf`,
+		`C:\Windows\Fonts\msyh.ttc`,
+		`C:\Windows\Fonts\arial.ttf`,
+		// macOS
+		"/System/Library/Fonts/PingFang.ttc",
+		"/System/Library/Fonts/STHeiti Medium.ttc",
+		"/System/Library/Fonts/Supplemental/Arial.ttf",
+		"/Library/Fonts/Arial.ttf",
+		// Linux
+		"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+		"/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+		"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+		"/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+		"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 	}
 	for _, p := range paths {
 		data, err := os.ReadFile(p)
 		if err != nil {
+			if !os.IsNotExist(err) {
+				log.Printf("font: read %s: %v", p, err)
+			}
 			continue
 		}
-		tt, err := opentype.Parse(data)
+		tt, err := parseFontData(data, strings.HasSuffix(strings.ToLower(p), ".ttc"))
 		if err != nil {
+			log.Printf("font: parse %s: %v", p, err)
 			continue
 		}
-		g.fontLarge, _ = opentype.NewFace(tt, &opentype.FaceOptions{Size: 22, DPI: 72, Hinting: font.HintingFull})
-		g.font, _ = opentype.NewFace(tt, &opentype.FaceOptions{Size: 16, DPI: 72, Hinting: font.HintingFull})
-		g.fontSmall, _ = opentype.NewFace(tt, &opentype.FaceOptions{Size: 13, DPI: 72, Hinting: font.HintingFull})
+		if g.setFontFaces(tt) {
+			log.Printf("font: using %s", p)
+			return
+		}
+		log.Printf("font: create faces from %s failed", p)
+	}
+
+	// Embedded fallback so at least Latin text is rendered.
+	tt, err := opentype.Parse(goregular.TTF)
+	if err != nil {
+		log.Printf("font: no usable system font found; embedded goregular fallback parse failed: %v", err)
 		return
 	}
+	if g.setFontFaces(tt) {
+		log.Printf("font: no usable system font found; using embedded Go Regular (goregular) fallback")
+		return
+	}
+	log.Printf("font: no usable system font found; embedded goregular fallback face creation failed")
+}
+
+// parseFontData parses a single font, or the first font of a .ttc collection.
+func parseFontData(data []byte, isTTC bool) (*opentype.Font, error) {
+	if isTTC {
+		coll, err := opentype.ParseCollection(data)
+		if err != nil {
+			return nil, err
+		}
+		if coll.NumFonts() == 0 {
+			return nil, fmt.Errorf("empty font collection")
+		}
+		return coll.Font(0)
+	}
+	return opentype.Parse(data)
+}
+
+func (g *Game) setFontFaces(tt *opentype.Font) bool {
+	large, err := opentype.NewFace(tt, &opentype.FaceOptions{Size: 22, DPI: 72, Hinting: font.HintingFull})
+	if err != nil {
+		return false
+	}
+	normal, err := opentype.NewFace(tt, &opentype.FaceOptions{Size: 16, DPI: 72, Hinting: font.HintingFull})
+	if err != nil {
+		return false
+	}
+	small, err := opentype.NewFace(tt, &opentype.FaceOptions{Size: 13, DPI: 72, Hinting: font.HintingFull})
+	if err != nil {
+		return false
+	}
+	g.fontLarge, g.font, g.fontSmall = large, normal, small
+	return true
 }
 
 func (g *Game) loadOsz(path string) error {
@@ -166,16 +231,16 @@ func (g *Game) selectBeatmap(idx int) {
 		return
 	}
 
-	// Stop current playback first
-	g.Stop()
+	// Switching difficulty: fully stop (close) the old audio instance
+	// before loading the new one. This is intentionally not Rewind,
+	// which would keep the old instance alive.
+	if g.audioPl != nil {
+		g.audioPl.Stop()
+	}
+	g.status = StatusStopped
 
 	g.selIdx = idx
 	g.beatmap = g.beatmaps[idx]
-
-	g.notes = make([]NoteAnim, len(g.beatmap.HitObjects))
-	for i := range g.beatmap.HitObjects {
-		g.notes[i] = NoteAnim{Obj: &g.beatmap.HitObjects[i], Active: true}
-	}
 
 	g.preRender()
 
@@ -184,11 +249,13 @@ func (g *Game) selectBeatmap(idx int) {
 		audioPath := g.findAudioPath()
 		if audioPath != "" && g.audioPl != nil {
 			if err := g.audioPl.Load(audioPath); err != nil {
-				fmt.Printf("audio warn: %v\n", err)
+				log.Printf("audio: load %s: %v", audioPath, err)
 			}
 		}
+		if g.audioPl != nil {
+			g.status = g.audioPl.GetStatus()
+		}
 	}
-
 }
 
 func (g *Game) preRender() {
@@ -227,24 +294,30 @@ func (g *Game) preRender() {
 	g.noteImg = ebiten.NewImage(nw, noteHeight)
 	g.noteImg.Fill(clrNote)
 
-	g.missedImg = ebiten.NewImage(nw, noteHeight)
-	g.missedImg.Fill(clrMissed)
-
 	// Progress bar
 	g.progressBg = ebiten.NewImage(260, 6)
 	g.progressBg.Fill(clrProgressBg)
 	g.progressFill = ebiten.NewImage(260, 6)
 	g.progressFill.Fill(clrProgress)
+
+	// 1x1 solid image stretched with GeoM.Scale for hold bodies and
+	// the progress fill in the draw path.
+	if g.solidImg == nil {
+		g.solidImg = ebiten.NewImage(1, 1)
+		g.solidImg.Fill(color.White)
+	}
 }
 
 func (g *Game) loadBg(path string) {
 	f, err := os.Open(path)
 	if err != nil {
+		log.Printf("background: open %s: %v", path, err)
 		return
 	}
 	defer f.Close()
 	img, _, err := image.Decode(f)
 	if err != nil {
+		log.Printf("background: decode %s: %v", path, err)
 		return
 	}
 	g.bgImg = ebiten.NewImageFromImage(img)
@@ -277,7 +350,7 @@ func (g *Game) findAudioPath() string {
 	}
 	// First try the beatmap's own AudioFilename
 	if g.beatmap.AudioFilename != "" {
-		audioPath := g.loadResult.ExtractPath + "/" + g.beatmap.AudioFilename
+		audioPath := filepath.Join(g.loadResult.ExtractPath, g.beatmap.AudioFilename)
 		if _, err := os.Stat(audioPath); err == nil {
 			return audioPath
 		}
@@ -294,31 +367,19 @@ func (g *Game) getScrollSpeed() float64 {
 func (g *Game) Update() error {
 	g.initAudio()
 	g.handleInput()
-	if g.status == StatusPlaying {
-		g.updateNotes()
-	}
 	return nil
 }
 
 func (g *Game) handleInput() {
 	if inpututil.IsKeyJustPressed(ebiten.KeySpace) {
-		if g.status == StatusPlaying {
-			g.Pause()
+		if g.IsPlaying() {
+			_ = g.Pause()
 		} else {
-			g.Play()
+			_ = g.Play()
 		}
 	}
 	if inpututil.IsKeyJustPressed(ebiten.KeyEscape) {
-		g.Stop()
-	}
-	if inpututil.IsKeyJustPressed(ebiten.KeyMinus) {
-		g.SetSpeed(g.speed - 0.25)
-	}
-	if inpututil.IsKeyJustPressed(ebiten.KeyEqual) {
-		g.SetSpeed(g.speed + 0.25)
-	}
-	if inpututil.IsKeyJustPressed(ebiten.Key0) {
-		g.SetSpeed(1.0)
+		_ = g.Rewind()
 	}
 	if inpututil.IsKeyJustPressed(ebiten.KeyLeft) {
 		g.selectBeatmap(g.selIdx - 1)
@@ -330,10 +391,10 @@ func (g *Game) handleInput() {
 		g.showDbg = !g.showDbg
 	}
 	if inpututil.IsKeyJustPressed(ebiten.KeyUp) {
-		g.Seek(g.GetPosition() + 5)
+		_ = g.Seek(g.GetPosition() + 5)
 	}
 	if inpututil.IsKeyJustPressed(ebiten.KeyDown) {
-		g.Seek(g.GetPosition() - 5)
+		_ = g.Seek(g.GetPosition() - 5)
 	}
 
 	// Scroll speed tier adjustment with [ and ]
@@ -352,18 +413,30 @@ func (g *Game) handleInput() {
 	}
 }
 
-func (g *Game) updateNotes() {
-	ct := g.GetPosition() * 1000
-	for i := range g.notes {
-		n := &g.notes[i]
-		if !n.Active || n.Hit || n.Missed {
-			continue
-		}
-		// Note passes the judge line -> mark as missed
-		if ct >= float64(n.Obj.Time) {
-			n.Missed = true
-		}
+// noteY computes the Y position (top edge) of a note head at objMs given
+// the current playback time currentMs and scroll speed in px/s. Notes
+// keep travelling past the judge line; visibility is purely a function
+// of this Y position within the track.
+func noteY(objMs, currentMs, pxPerSec float64) float64 {
+	return float64(judgeLineY) - (objMs-currentMs)*pxPerSec/1000.0
+}
+
+// holdBodyGeometry returns the top edge and height of a hold body. The
+// tail is later than the head and therefore above it (smaller Y), so the
+// body sits above the head: top is the tail Y and the body extends down
+// to the head Y.
+func holdBodyGeometry(headY, tailY float64) (top, height float64) {
+	height = headY - tailY
+	if height < 0 {
+		height = 0
 	}
+	return tailY, height
+}
+
+// inTrack reports whether a rect starting at y with the given height
+// intersects the play field vertically.
+func inTrack(y, height float64) bool {
+	return y+height > float64(playFieldY) && y < float64(playFieldY+playFieldHeight)
 }
 
 func (g *Game) Draw(screen *ebiten.Image) {
@@ -399,56 +472,49 @@ func (g *Game) drawField(screen *ebiten.Image) {
 	screen.DrawImage(g.judgeGlowImg, jgop)
 }
 
+// drawSolid draws a solid-color rectangle by stretching the pre-rendered
+// 1x1 image. It allocates no new images.
+func (g *Game) drawSolid(screen *ebiten.Image, clr color.RGBA, x, y, w, h float64) {
+	if g.solidImg == nil || w <= 0 || h <= 0 {
+		return
+	}
+	op := &ebiten.DrawImageOptions{}
+	op.GeoM.Scale(w, h)
+	op.GeoM.Translate(x, y)
+	op.ColorM.Scale(float64(clr.R)/255, float64(clr.G)/255, float64(clr.B)/255, float64(clr.A)/255)
+	screen.DrawImage(g.solidImg, op)
+}
+
 func (g *Game) drawNotes(screen *ebiten.Image) {
 	if g.beatmap == nil || g.noteImg == nil {
 		return
 	}
 
 	ct := g.GetPosition() * 1000
-	spd := g.getScrollSpeed() * g.speed
+	spd := g.getScrollSpeed()
 
-	for _, n := range g.notes {
-		if !n.Active || n.Hit || n.Missed {
-			continue
-		}
+	for i := range g.beatmap.HitObjects {
+		obj := &g.beatmap.HitObjects[i]
+		nx := playFieldX + obj.Column*g.colWidth + noteGap
+		headY := noteY(float64(obj.Time), ct, spd)
 
-		td := float64(n.Obj.Time) - ct
-		yOff := td * spd / 1000.0
-		ny := judgeLineY - int(yOff)
-
-		// Don't draw notes that have reached or passed the judge line
-		if ny >= judgeLineY {
-			continue
-		}
-
-		// Don't draw notes above the play field (they should appear from the top of the track)
-		if ny < playFieldY {
-			continue
-		}
-
-		nx := playFieldX + n.Obj.Column*g.colWidth + noteGap
-
-		if n.Obj.IsHold {
-			op := &ebiten.DrawImageOptions{}
-			op.GeoM.Translate(float64(nx), float64(ny))
-			screen.DrawImage(g.noteImg, op)
-
-			hd := float64(n.Obj.HoldEndTime) - float64(n.Obj.Time)
-			hh := int(hd * spd / 1000.0)
-			if hh > 0 {
+		if obj.IsHold {
+			tailY := noteY(float64(obj.HoldEndTime), ct, spd)
+			bodyTop, bodyH := holdBodyGeometry(headY, tailY)
+			if bodyH > 0 && inTrack(bodyTop, bodyH) {
 				bw := g.colWidth - noteGap*2 - 8
 				if bw < 2 {
 					bw = 2
 				}
-				body := ebiten.NewImage(bw, hh)
-				body.Fill(clrHold)
-				bop := &ebiten.DrawImageOptions{}
-				bop.GeoM.Translate(float64(nx+4), float64(ny+noteHeight))
-				screen.DrawImage(body, bop)
+				g.drawSolid(screen, clrHold, float64(nx+4), bodyTop, float64(bw), bodyH)
 			}
-		} else {
+		}
+
+		// Draw the head while any part of it is inside the track, even
+		// after it has passed the judge line.
+		if inTrack(headY, noteHeight) {
 			op := &ebiten.DrawImageOptions{}
-			op.GeoM.Translate(float64(nx), float64(ny))
+			op.GeoM.Translate(float64(nx), headY)
 			screen.DrawImage(g.noteImg, op)
 		}
 	}
@@ -486,18 +552,14 @@ func (g *Game) drawUI(screen *ebiten.Image) {
 
 	pos := g.GetPosition()
 	dur := g.GetDuration()
-	if dur > 0 && g.progressFill != nil {
+	if dur > 0 {
 		p := pos / dur
 		if p > 0.01 {
-			cw := int(float64(260) * p)
+			cw := float64(260) * p
 			if cw > 260 {
 				cw = 260
 			}
-			part := ebiten.NewImage(cw, 6)
-			part.Fill(clrProgress)
-			op := &ebiten.DrawImageOptions{}
-			op.GeoM.Translate(float64(pbx), float64(pby))
-			screen.DrawImage(part, op)
+			g.drawSolid(screen, clrProgress, float64(pbx), float64(pby), cw, 6)
 		}
 	}
 
@@ -515,32 +577,25 @@ func (g *Game) drawUI(screen *ebiten.Image) {
 		statusClr = clrAccent
 	case StatusPaused:
 		statusText = "⏸ Paused"
-		statusClr = clrSpeed
+		statusClr = clrPaused
 	}
 	if g.font != nil {
 		text.Draw(screen, statusText, g.font, ux, 190, statusClr)
 	}
 
-	// Speed
-	if g.font != nil {
-		text.Draw(screen, fmt.Sprintf("Speed: %.2fx", g.speed), g.font, ux, 215, clrSpeed)
-	}
-
 	// Scroll speed
 	scrollVal := g.getScrollSpeed()
 	if g.fontSmall != nil {
-		text.Draw(screen, fmt.Sprintf("Scroll: %.0f px/s [Tier %d]", scrollVal, g.scrollTier), g.fontSmall, ux, 235, clrTextDim)
+		text.Draw(screen, fmt.Sprintf("Scroll: %.0f px/s [Tier %d]", scrollVal, g.scrollTier), g.fontSmall, ux, 215, clrTextDim)
 	}
 
 	// Controls
 	ctrls := []string{
 		"Space  Play / Pause",
-		"+ / -  Speed",
-		"0      Reset Speed",
 		"[ / ]  Scroll Speed",
 		"↑ / ↓  Seek ±5s",
 		"← / →  Difficulty",
-		"Esc    Stop",
+		"Esc    Back to Start",
 		"F1     Debug",
 	}
 	sy := screenHeight - 30 - len(ctrls)*18
@@ -555,13 +610,16 @@ func (g *Game) drawDebug(screen *ebiten.Image) {
 	if g.fontSmall == nil {
 		return
 	}
+	noteCount := 0
+	if g.beatmap != nil {
+		noteCount = len(g.beatmap.HitObjects)
+	}
 	info := []string{
 		fmt.Sprintf("FPS: %.1f", ebiten.ActualFPS()),
 		fmt.Sprintf("TPS: %.1f", ebiten.ActualTPS()),
-		fmt.Sprintf("Notes: %d", len(g.notes)),
+		fmt.Sprintf("Notes: %d", noteCount),
 		fmt.Sprintf("Pos: %.2fs", g.GetPosition()),
 		fmt.Sprintf("Dur: %.2fs", g.GetDuration()),
-		fmt.Sprintf("Speed: %.2f", g.speed),
 		fmt.Sprintf("Scroll: %.0f (Tier %d)", g.getScrollSpeed(), g.scrollTier),
 	}
 	for i, s := range info {
@@ -577,46 +635,73 @@ func (g *Game) Layout(outsideWidth, outsideHeight int) (int, int) {
 
 func (g *Game) Play() error {
 	if g.audioPl == nil {
-		return fmt.Errorf("no audio")
-	}
-	if err := g.audioPl.Play(); err != nil {
+		err := fmt.Errorf("no audio")
+		log.Printf("play: %v", err)
 		return err
 	}
-	g.status = StatusPlaying
+	if err := g.audioPl.Play(); err != nil {
+		log.Printf("play: %v", err)
+		return err
+	}
+	g.status = g.audioPl.GetStatus()
 	return nil
 }
 
 func (g *Game) Pause() error {
-	if g.audioPl != nil {
-		g.audioPl.Pause()
+	if g.audioPl == nil {
+		err := fmt.Errorf("no audio")
+		log.Printf("pause: %v", err)
+		return err
 	}
-	g.status = StatusPaused
+	g.audioPl.Pause()
+	g.status = g.audioPl.GetStatus()
 	return nil
 }
 
-func (g *Game) Stop() error {
-	if g.audioPl != nil {
-		g.audioPl.Stop()
+// Rewind returns to the start, paused, keeping the audio instance alive
+// so Space can play from the beginning again.
+func (g *Game) Rewind() error {
+	if g.audioPl == nil {
+		err := fmt.Errorf("no audio")
+		log.Printf("rewind: %v", err)
+		return err
 	}
-	g.status = StatusStopped
-	for i := range g.notes {
-		g.notes[i].Active = true
-		g.notes[i].Hit = false
-		g.notes[i].Missed = false
+	if err := g.audioPl.Rewind(); err != nil {
+		log.Printf("rewind: %v", err)
+		return err
 	}
+	g.status = g.audioPl.GetStatus()
 	return nil
 }
 
 func (g *Game) Seek(seconds float64) error {
+	if g.audioPl == nil {
+		err := fmt.Errorf("no audio")
+		log.Printf("seek: %v", err)
+		return err
+	}
+	if err := g.audioPl.Seek(seconds); err != nil {
+		log.Printf("seek to %.2fs: %v", seconds, err)
+		return err
+	}
+	g.status = g.audioPl.GetStatus()
 	return nil
 }
 
-func (g *Game) SetSpeed(rate float64) error {
-	g.speed = math.Max(0.25, math.Min(3.0, rate))
-	if g.audioPl != nil {
-		g.audioPl.SetSpeed(g.speed)
+// Close fully stops the audio player and removes extracted files.
+// It is safe to call more than once.
+func (g *Game) Close() {
+	if g == nil || g.closed {
+		return
 	}
-	return nil
+	g.closed = true
+	if g.audioPl != nil {
+		g.audioPl.Stop()
+	}
+	if g.oszLoader != nil {
+		g.oszLoader.Cleanup(g.loadResult)
+	}
+	g.status = StatusStopped
 }
 
 func (g *Game) GetPosition() float64 {
@@ -634,16 +719,10 @@ func (g *Game) GetDuration() float64 {
 }
 
 func (g *Game) IsPlaying() bool {
-	return g.status == StatusPlaying
-}
-
-func (g *Game) GetState() PlaybackState {
-	return PlaybackState{
-		Status:   g.status,
-		Position: g.GetPosition(),
-		Duration: g.GetDuration(),
-		Speed:    g.speed,
+	if g.audioPl != nil {
+		return g.audioPl.IsPlaying()
 	}
+	return g.status == StatusPlaying
 }
 
 func (g *Game) SetVolume(vol float64) error {
@@ -663,9 +742,4 @@ func fmtTime(s float64) string {
 		s = 0
 	}
 	return fmt.Sprintf("%02d:%02d", int(s)/60, int(s)%60)
-}
-
-func init() {
-	image.RegisterFormat("png", "png", nil, nil)
-	image.RegisterFormat("jpeg", "jpeg", nil, nil)
 }
