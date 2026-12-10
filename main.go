@@ -53,22 +53,26 @@ func run() (exitCode int) {
 		}
 		sort.Strings(matches)
 		if len(matches) == 0 {
-			fmt.Fprintf(os.Stderr, "No .osz files found in the current directory.\n")
-			fmt.Fprintf(os.Stderr, "Usage: %s [file.osz]\n", os.Args[0])
-			return 1
-		}
-		oszPath = matches[0]
-		if len(matches) > 1 {
-			log.Printf("Multiple .osz files found (%d); using first in sorted order: %s", len(matches), oszPath)
+			// Start empty and wait for the user to drop a .osz file
+			// onto the window instead of exiting.
+			log.Printf("No .osz files found in the current directory; starting empty, drag a .osz file onto the window")
+			oszPath = ""
+		} else {
+			oszPath = matches[0]
+			if len(matches) > 1 {
+				log.Printf("Multiple .osz files found (%d); using first in sorted order: %s", len(matches), oszPath)
+			}
 		}
 	}
 
 	log.Printf("OSZ path: %s", oszPath)
 
-	// Check if file exists
-	if _, err := os.Stat(oszPath); err != nil {
-		fmt.Fprintf(os.Stderr, "File not found: %s\n", oszPath)
-		return 1
+	// Check if file exists (skipped for an empty start)
+	if oszPath != "" {
+		if _, err := os.Stat(oszPath); err != nil {
+			fmt.Fprintf(os.Stderr, "File not found: %s\n", oszPath)
+			return 1
+		}
 	}
 
 	log.Println("File exists, creating game...")

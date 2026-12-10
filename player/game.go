@@ -6,11 +6,13 @@ import (
 	"image/color"
 	_ "image/jpeg"
 	_ "image/png"
+	"io/fs"
 	"log"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/audio"
@@ -37,8 +39,9 @@ const (
 	screenWidth  = 800
 	screenHeight = 600
 
-	playFieldX      = 60
-	playFieldY      = 40
+	playFieldX = 60
+	// Leave room for the fixed top menu bar (menuBarHeight in menu.go).
+	playFieldY      = menuBarHeight + 40
 	playFieldWidth  = 420
 	playFieldHeight = 520
 
@@ -95,8 +98,20 @@ type Game struct {
 	selIdx   int
 	oszPath  string
 
-	// Scroll speed tier
+	// Scroll speed tier (kept across beatmap swaps)
 	scrollTier int
+
+	// Toast hint shown briefly at the bottom of the window.
+	toastText  string
+	toastUntil time.Time
+
+	// Top menu bar state (see menu.go). openMenu is -1 when closed.
+	openMenu      int
+	quitRequested bool
+
+	// Centered help/about panel (see menu.go).
+	showHelp  bool
+	helpTopic string
 
 	// Pre-rendered images
 	trackImg     *ebiten.Image
@@ -117,14 +132,171 @@ func NewGame(oszPath string) (*Game, error) {
 		oszPath:    oszPath,
 		scrollTier: scrollTierDefault,
 		oszLoader:  osu.NewOszLoader("extracted"),
+		openMenu:   -1,
 	}
 
 	g.loadFont()
-	if err := g.loadOsz(oszPath); err != nil {
-		return nil, fmt.Errorf("failed to load .osz: %w", err)
+	// solidImg must exist even with no beatmap (empty start, menu bar).
+	g.ensureSolidImg()
+	// An empty path means start with no beatmap and wait for a drop.
+	if oszPath != "" {
+		if err := g.loadOsz(oszPath); err != nil {
+			return nil, fmt.Errorf("failed to load .osz: %w", err)
+		}
 	}
 
 	return g, nil
+}
+
+func (g *Game) ensureSolidImg() {
+	if g.solidImg == nil {
+		g.solidImg = ebiten.NewImage(1, 1)
+		g.solidImg.Fill(color.White)
+	}
+}
+
+func (g *Game) showToast(msg string) {
+	g.toastText = msg
+	g.toastUntil = time.Now().Add(3500 * time.Millisecond)
+}
+
+// loadOszAtomic parses path first; only on success does it stop the old
+// audio, clean up the old extraction, swap in the new beatmap, select
+// difficulty 0 and load the background. On failure the old beatmap (if
+// any) keeps running untouched. scrollTier is intentionally preserved.
+func (g *Game) loadOszAtomic(path string, autoplay bool) error {
+	res, err := g.oszLoader.Load(path)
+	if err != nil {
+		return err
+	}
+
+	oldPath := g.oszPath
+	oldRes := g.loadResult
+	if g.audioPl != nil {
+		g.audioPl.Stop()
+	}
+	// The previous drop's temp .osz is no longer current once the new
+	// one is adopted; remove it (the new temp path is kept for reload).
+	if oldPath != "" && oldPath != path && isDroppedTempPath(oldPath) {
+		os.Remove(oldPath)
+	}
+	// Reloading the same file reuses the same extract path (Load already
+	// replaced its contents); cleaning it up here would delete the new
+	// extraction, so skip cleanup when the paths coincide.
+	if oldRes != nil && oldRes.ExtractPath != res.ExtractPath {
+		g.oszLoader.Cleanup(oldRes)
+	}
+
+	g.oszPath = path
+	g.loadResult = res
+	g.beatmaps = res.Beatmaps
+	g.bgImg = nil
+	g.bgOpt = nil
+	if len(g.beatmaps) > 0 {
+		g.selectBeatmap(0)
+	}
+	if res.BgImagePath != "" {
+		g.loadBg(res.BgImagePath)
+	}
+	if autoplay {
+		g.initAudio()
+		if err := g.Play(); err != nil {
+			log.Printf("loadOszAtomic: autoplay: %v", err)
+		}
+	}
+	return nil
+}
+
+func (g *Game) reloadCurrent() {
+	if g.oszPath == "" {
+		g.showToast("没有可重新载入的谱面")
+		return
+	}
+	if err := g.loadOszAtomic(g.oszPath, true); err != nil {
+		log.Printf("reload %s: %v", g.oszPath, err)
+		g.showToast("重新载入失败，旧谱面继续播放")
+		return
+	}
+	g.showToast("已重新载入当前谱面")
+}
+
+// handleDroppedFiles loads the first dropped .osz (case-insensitive).
+// ebiten.DroppedFiles returns nil when nothing was dropped.
+func (g *Game) handleDroppedFiles() {
+	fsys := ebiten.DroppedFiles()
+	if fsys == nil {
+		return
+	}
+	entries, err := fs.ReadDir(fsys, ".")
+	if err != nil {
+		log.Printf("dropped: read dir: %v", err)
+		g.showToast("读取拖入文件失败")
+		return
+	}
+	name := ""
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if strings.HasSuffix(strings.ToLower(e.Name()), ".osz") {
+			name = e.Name()
+			break
+		}
+	}
+	if name == "" {
+		log.Printf("dropped: no .osz file among %d dropped entries", len(entries))
+		g.showToast("未找到 .osz 文件，请拖入 .osz 谱面文件")
+		return
+	}
+	data, err := fs.ReadFile(fsys, name)
+	if err != nil {
+		log.Printf("dropped: read %s: %v", name, err)
+		g.showToast("读取拖入的 .osz 失败")
+		return
+	}
+	tmp, err := os.CreateTemp("", "osu-player-drop-*.osz")
+	if err != nil {
+		log.Printf("dropped: create temp file: %v", err)
+		g.showToast("写入临时 .osz 失败")
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		log.Printf("dropped: write temp file: %v", err)
+		g.showToast("写入临时 .osz 失败")
+		return
+	}
+	tmp.Close()
+
+	if err := g.loadOszAtomic(tmpPath, true); err != nil {
+		// Adopted path stays the old one; drop the failed temp file and
+		// any partial extraction derived from it.
+		log.Printf("dropped: load %s: %v", name, err)
+		os.RemoveAll(filepath.Join("extracted", filepath.Base(tmpPath)+"_extracted"))
+		os.Remove(tmpPath)
+		g.showToast("加载失败，旧谱面继续播放")
+		return
+	}
+	g.showToast("已加载：" + name)
+}
+
+// isDroppedTempPath reports whether path looks like a temp file created
+// by handleDroppedFiles, so adopted-then-replaced drops can be removed.
+func isDroppedTempPath(path string) bool {
+	base := filepath.Base(path)
+	return strings.HasPrefix(base, "osu-player-drop-") && strings.HasSuffix(strings.ToLower(base), ".osz")
+}
+
+func (g *Game) adjustScrollTier(delta int) {
+	g.scrollTier += delta
+	maxTier := int((scrollTierMax - scrollTierMin) / scrollTierStep)
+	if g.scrollTier < 0 {
+		g.scrollTier = 0
+	}
+	if g.scrollTier > maxTier {
+		g.scrollTier = maxTier
+	}
 }
 
 func (g *Game) loadFont() {
@@ -302,10 +474,7 @@ func (g *Game) preRender() {
 
 	// 1x1 solid image stretched with GeoM.Scale for hold bodies and
 	// the progress fill in the draw path.
-	if g.solidImg == nil {
-		g.solidImg = ebiten.NewImage(1, 1)
-		g.solidImg.Fill(color.White)
-	}
+	g.ensureSolidImg()
 }
 
 func (g *Game) loadBg(path string) {
@@ -366,50 +535,71 @@ func (g *Game) getScrollSpeed() float64 {
 
 func (g *Game) Update() error {
 	g.initAudio()
+	g.handleDroppedFiles()
+	if g.showHelp {
+		// Click anywhere closes the help/about panel.
+		if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) {
+			g.showHelp = false
+		}
+	} else {
+		g.handleMenuMouse()
+	}
 	g.handleInput()
+	if g.toastText != "" && time.Now().After(g.toastUntil) {
+		g.toastText = ""
+	}
+	if g.quitRequested {
+		return ebiten.Termination
+	}
 	return nil
 }
 
 func (g *Game) handleInput() {
-	if inpututil.IsKeyJustPressed(ebiten.KeySpace) {
+	// Esc priority: help panel, then open menu, then back to start.
+	if inpututil.IsKeyJustPressed(ebiten.KeyEscape) {
+		if g.showHelp {
+			g.showHelp = false
+		} else if g.openMenu >= 0 {
+			g.openMenu = -1
+		} else if g.beatmap != nil {
+			_ = g.Rewind()
+		}
+		return
+	}
+	if g.showHelp {
+		return
+	}
+
+	hasMap := g.beatmap != nil
+	if hasMap && inpututil.IsKeyJustPressed(ebiten.KeySpace) {
 		if g.IsPlaying() {
 			_ = g.Pause()
 		} else {
 			_ = g.Play()
 		}
 	}
-	if inpututil.IsKeyJustPressed(ebiten.KeyEscape) {
-		_ = g.Rewind()
-	}
-	if inpututil.IsKeyJustPressed(ebiten.KeyLeft) {
+	if hasMap && inpututil.IsKeyJustPressed(ebiten.KeyLeft) {
 		g.selectBeatmap(g.selIdx - 1)
 	}
-	if inpututil.IsKeyJustPressed(ebiten.KeyRight) {
+	if hasMap && inpututil.IsKeyJustPressed(ebiten.KeyRight) {
 		g.selectBeatmap(g.selIdx + 1)
 	}
 	if inpututil.IsKeyJustPressed(ebiten.KeyF1) {
 		g.showDbg = !g.showDbg
 	}
-	if inpututil.IsKeyJustPressed(ebiten.KeyUp) {
+	if hasMap && inpututil.IsKeyJustPressed(ebiten.KeyUp) {
 		_ = g.Seek(g.GetPosition() + 5)
 	}
-	if inpututil.IsKeyJustPressed(ebiten.KeyDown) {
+	if hasMap && inpututil.IsKeyJustPressed(ebiten.KeyDown) {
 		_ = g.Seek(g.GetPosition() - 5)
 	}
 
 	// Scroll speed tier adjustment with [ and ]
 	if inpututil.IsKeyJustPressed(ebiten.KeyLeftBracket) {
-		g.scrollTier--
-		if g.scrollTier < 0 {
-			g.scrollTier = 0
-		}
+		g.adjustScrollTier(-1)
 	}
 	if inpututil.IsKeyJustPressed(ebiten.KeyRightBracket) {
-		maxTier := int((scrollTierMax - scrollTierMin) / scrollTierStep)
-		g.scrollTier++
-		if g.scrollTier > maxTier {
-			g.scrollTier = maxTier
-		}
+		g.adjustScrollTier(1)
 	}
 }
 
@@ -452,6 +642,12 @@ func (g *Game) Draw(screen *ebiten.Image) {
 
 	if g.showDbg {
 		g.drawDebug(screen)
+	}
+
+	g.drawMenuBar(screen)
+	g.drawToast(screen)
+	if g.showHelp {
+		g.drawHelpPanel(screen)
 	}
 }
 
@@ -522,6 +718,17 @@ func (g *Game) drawNotes(screen *ebiten.Image) {
 
 func (g *Game) drawUI(screen *ebiten.Image) {
 	if g.beatmap == nil {
+		// Empty start: prompt the user to drop a .osz file.
+		msg := "将 .osz 文件拖到窗口开始播放"
+		if g.fontLarge != nil {
+			w := text.BoundString(g.fontLarge, msg).Dx()
+			text.Draw(screen, msg, g.fontLarge, (screenWidth-w)/2, screenHeight/2, clrText)
+		}
+		sub := "也可通过命令参数指定谱面文件"
+		if g.font != nil {
+			w := text.BoundString(g.font, sub).Dx()
+			text.Draw(screen, sub, g.font, (screenWidth-w)/2, screenHeight/2+32, clrTextDim)
+		}
 		return
 	}
 
@@ -604,6 +811,25 @@ func (g *Game) drawUI(screen *ebiten.Image) {
 			text.Draw(screen, c, g.fontSmall, ux, sy+i*18, clrTextDim)
 		}
 	}
+}
+
+func (g *Game) drawToast(screen *ebiten.Image) {
+	if g.toastText == "" || time.Now().After(g.toastUntil) {
+		return
+	}
+	if g.fontSmall == nil {
+		return
+	}
+	w := text.BoundString(g.fontSmall, g.toastText).Dx() + 24
+	h := 26
+	x := (screenWidth - w) / 2
+	y := screenHeight - h - 12
+	g.drawSolid(screen, clrMenuPanel, float64(x), float64(y), float64(w), float64(h))
+	g.drawSolid(screen, clrMenuBorder, float64(x), float64(y), float64(w), 1)
+	g.drawSolid(screen, clrMenuBorder, float64(x), float64(y+h-1), float64(w), 1)
+	g.drawSolid(screen, clrMenuBorder, float64(x), float64(y), 1, float64(h))
+	g.drawSolid(screen, clrMenuBorder, float64(x+w-1), float64(y), 1, float64(h))
+	text.Draw(screen, g.toastText, g.fontSmall, x+12, y+18, clrText)
 }
 
 func (g *Game) drawDebug(screen *ebiten.Image) {
@@ -700,6 +926,9 @@ func (g *Game) Close() {
 	}
 	if g.oszLoader != nil {
 		g.oszLoader.Cleanup(g.loadResult)
+	}
+	if isDroppedTempPath(g.oszPath) {
+		os.Remove(g.oszPath)
 	}
 	g.status = StatusStopped
 }
