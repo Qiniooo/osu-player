@@ -88,8 +88,8 @@ func cleanedZipEntryPath(extractPath, name string) (string, error) {
 	return dest, nil
 }
 
-// isPathWithinDir reports whether target is inside dir (strictly below it).
-func isPathWithinDir(dir, target string) bool {
+// IsPathWithinDir reports whether target is inside dir (strictly below it).
+func IsPathWithinDir(dir, target string) bool {
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		return false
@@ -153,7 +153,7 @@ func (l *OszLoader) Load(oszPath string) (*LoadResult, error) {
 			continue
 		}
 
-		if !isPathWithinDir(extractPath, savePath) {
+		if !IsPathWithinDir(extractPath, savePath) {
 			return nil, fmt.Errorf("unsafe zip entry %q: path escapes extract directory", f.Name)
 		}
 
@@ -229,7 +229,7 @@ func (l *OszLoader) Load(oszPath string) (*LoadResult, error) {
 		}
 		normalized := strings.ReplaceAll(beatmap.BackgroundImage, "\\", "/")
 		candidate := filepath.Join(extractPath, filepath.FromSlash(path.Clean(normalized)))
-		if isPathWithinDir(extractPath, candidate) {
+		if IsPathWithinDir(extractPath, candidate) {
 			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
 				result.BgImagePath = candidate
 				break
@@ -253,7 +253,7 @@ func (l *OszLoader) Load(oszPath string) (*LoadResult, error) {
 	// Match audio file to first beatmap
 	if result.AudioPath == "" && result.Beatmaps[0].AudioFilename != "" {
 		audioPath := filepath.Join(extractPath, result.Beatmaps[0].AudioFilename)
-		if isPathWithinDir(extractPath, audioPath) {
+		if IsPathWithinDir(extractPath, audioPath) {
 			if _, err := os.Stat(audioPath); err == nil {
 				result.AudioPath = audioPath
 			}

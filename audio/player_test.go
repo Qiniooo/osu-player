@@ -30,6 +30,31 @@ func TestV05DurationFromPCMBytes(t *testing.T) {
 	}
 }
 
+func TestPlaybackEnded(t *testing.T) {
+	tests := []struct {
+		name     string
+		status   PlayStatus
+		pos      time.Duration
+		duration time.Duration
+		want     bool
+	}{
+		{"playing at duration", StatusPlaying, 10 * time.Second, 10 * time.Second, true},
+		{"playing past duration", StatusPlaying, 11 * time.Second, 10 * time.Second, true},
+		{"playing before duration", StatusPlaying, 9 * time.Second, 10 * time.Second, false},
+		{"paused at duration", StatusPaused, 10 * time.Second, 10 * time.Second, false},
+		{"stopped at duration", StatusStopped, 10 * time.Second, 10 * time.Second, false},
+		{"playing zero duration", StatusPlaying, 10 * time.Second, 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := playbackEnded(tt.status, tt.pos, tt.duration)
+			if got != tt.want {
+				t.Errorf("playbackEnded(%v, %v, %v) = %v, want %v", tt.status, tt.pos, tt.duration, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestV05PlayerOffsetAndNoPlayer(t *testing.T) {
 	p := NewPlayer(nil)
 

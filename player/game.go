@@ -351,8 +351,10 @@ func (g *Game) findAudioPath() string {
 	// First try the beatmap's own AudioFilename
 	if g.beatmap.AudioFilename != "" {
 		audioPath := filepath.Join(g.loadResult.ExtractPath, g.beatmap.AudioFilename)
-		if _, err := os.Stat(audioPath); err == nil {
-			return audioPath
+		if osu.IsPathWithinDir(g.loadResult.ExtractPath, audioPath) {
+			if _, err := os.Stat(audioPath); err == nil {
+				return audioPath
+			}
 		}
 	}
 	// Fall back to the first audio file found during extraction
@@ -366,6 +368,10 @@ func (g *Game) getScrollSpeed() float64 {
 
 func (g *Game) Update() error {
 	g.initAudio()
+	if g.audioPl != nil {
+		g.audioPl.Update()
+		g.status = g.audioPl.GetStatus()
+	}
 	g.handleInput()
 	return nil
 }
