@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>osu!mania Player — web demo</title>
+<style>
+  html, body { margin: 0; background: #0c0c16; color: #eee; font-family: system-ui, sans-serif; }
+  #wrap { display: flex; flex-direction: column; align-items: center; padding: 10px; gap: 8px; }
+  iframe { width: 800px; height: 600px; border: 2px dashed #555; background: #1a1a2e; display: block; }
+  #controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: center; max-width: 860px; }
+  button, select, input[type=file]::file-selector-button { background: #2a3a5e; color: #fff; border: 1px solid #445; border-radius: 4px; padding: 4px 10px; cursor: pointer; }
+  button.active { background: #ff6b9d; color: #111; }
+  label { font-size: 13px; color: #ccd; }
+  #status { font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; max-width: 860px; color: #9be7ff; }
+  #msg { font-size: 13px; color: #ffeb3b; min-height: 1em; }
+  a { color: #9be7ff; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div>Drop a .osz file onto the player, or choose a file. Keys go to the player after you click inside it.</div>
+  <iframe id="osu" src="player.html" allow="autoplay" title="osu!mania player"></iframe>
+  <div id="controls">
+    <input type="file" id="file" accept=".osz,.osu">
+    <button id="modePlay">Playback mode</button>
+    <button id="modeGame">Game mode</button>
+    <button id="play">Play</button>
+    <button id="pause">Pause</button>
+    <label>Seek <input type="range" id="seek" min="0" max="1" step="0.1" value="0" style="width:160px"> <span id="seekVal">0.0s</span></label>
+    <label>Scroll speed <input type="range" id="speed" min="100" max="2000" step="50" value="600"> <span id="speedVal">600 px/s</span></label>
+    <label>Difficulty <select id="diff"></select></label>
+  </div>
+  <div style="font-size:13px"><a href="embed-demo.html">iframe embed demo and postMessage snippet</a> · <a href="player.html">open the embedded player alone</a></div>
+  <div id="msg">Waiting for the player to start…</div>
+  <div id="status"></div>
+</div>
+<script>
+(function () {
+  const frame = document.getElementById("osu");
+  const msg = document.getElementById("msg");
+  const statusEl = document.getElementById("status");
+  const replies = [];
+  window.__replies = replies;
+  const api = () => frame.contentWindow && frame.contentWindow.osuPlayer;
+  const playerOrigin = new URL(frame.src, location.href).origin;
+  function send(m) { frame.contentWindow.postMessage(m, playerOrigin); }
+
+  async function loadFile(f, mode) {
+    const buf = await f.arrayBuffer();
+    send({ type: "load", name: f.name, data: buf, mode: mode || "" });
+  }
+  document.getElementById("file").addEventListener("change", (e) => { if (e.target.files[0]) loadFile(e.target.files[0]); });
+
+  // Drop anywhere on the demo page (outside the iframe) forwards the file.
+  window.addEventListener("dragover", (e) => e.preventDefault());
+  window.addEventListener("drop", (e) => {
+    e.preventDefault();
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) loadFile(f);
+  });
+
+  document.getElementById("play").onclick = () => send({ type: "play" });
+  document.getElementById("pause").onclick = () => send({ type: "pause" });
+  document.getElementById("modePlay").onclick = () => send({ type: "mode", mode: "playback" });
+  document.getElementById("modeGame").onclick = () => send({ type: "mode", mode: "game" });
+  const seek = document.getElementById("seek");
+  seek.addEventListener("input", () => { document.getElementById("seekVal").textContent = Number(seek.value).toFixed(1) + "s"; });
+  seek.addEventListener("change", () => send({ type: "seek", time: Number(seek.value) }));
+  const speed = document.getElementById("speed");
+  speed.addEventListener("input", () => {
+    document.getElementById("speedVal").textContent = speed.value + " px/s";
+    send({ type: "speed", value: Number(speed.value) });
+  });
+  document.getElementById("diff").addEventListener("change", (e) => send({ type: "difficulty", index: Number(e.target.value) }));
+
+  window.addEventListener("message", (e) => {
+    const d = e.data;
+    if (e.origin !== playerOrigin || e.source !== frame.contentWindow) return;
+    if (!d || d.source !== "osu-player") return;
+    replies.push(d);
+    if (!d.ok) msg.textContent = (d.command || "") + " failed: " + d.error;
+    else if (d.command === "load") msg.textContent = "Loaded " + d.file + ". Click Play, or switch to Game mode.";
+    if (d.command === "load" && d.ok) {
+      const sel = document.getElementById("diff");
+      sel.innerHTML = "";
+      for (let i = 0; i < (d.charts || 0); i++) {
+        const o = document.createElement("option");
+        o.value = i; o.textContent = "Difficulty " + (i + 1);
+        sel.appendChild(o);
+      }
+    }
+  });
+
+  setInterval(() => {
+    const a = api();
+    if (!a) return;
+    const s = a.state();
+    window.__osuState = s;
+    window.osuPlayer = a; // same-origin convenience for tests
+    statusEl.textContent = JSON.stringify(s);
+    if (msg.textContent.startsWith("Waiting")) msg.textContent = "Drop a .osz file onto the player, or choose a file.";
+    if (s.duration > 0) seek.max = s.duration.toFixed(1);
+    if (document.activeElement !== seek && s.loaded) {
+      seek.value = Math.max(0, s.position);
+      document.getElementById("seekVal").textContent = Math.max(0, s.position).toFixed(1) + "s / " + (s.duration || 0).toFixed(1) + "s";
+    }
+    if (s.loaded && typeof s.scroll === "number" && document.activeElement !== speed) {
+      speed.value = s.scroll;
+      document.getElementById("speedVal").textContent = s.scroll + " px/s";
+    }
+    document.getElementById("modePlay").classList.toggle("active", s.mode === "playback");
+    document.getElementById("modeGame").classList.toggle("active", s.mode === "game");
+  }, 200);
+})();
+</script>
+</body>
+</html>
