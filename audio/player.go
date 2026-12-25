@@ -30,8 +30,21 @@ type Player struct {
 	sampleRate   int
 	duration     time.Duration
 	volume       float64
-	audioFile    *os.File // Keep file open for streaming decoders
-	offset       float64  // seconds, added to the underlying player position
+	audioFile    *os.File  // Keep file open for streaming decoders
+	offset       float64   // seconds, added to the underlying player position
+	wall         wallClock // WASM only: wall-clock fallback position
+}
+
+// SharedContext returns the process-wide audio context, creating it on
+// first use. Ebitengine allows only one audio.Context per process
+// (NewContext panics otherwise), so playback mode, game mode and any
+// chart reloaded later (for example a file dropped into the WASM page)
+// must all share it.
+func SharedContext() *audio.Context {
+	if c := audio.CurrentContext(); c != nil {
+		return c
+	}
+	return audio.NewContext(44100)
 }
 
 // NewPlayer creates a new audio player
@@ -145,14 +158,20 @@ func (p *Player) Play() error {
 	}
 
 	// If playback has reached (or is very near) the end, restart from 0.
-	if p.duration > 0 && p.audioPlayer.Position() >= p.duration-100*time.Millisecond {
+	atEnd := p.duration > 0 && p.audioPlayer.Position() >= p.duration-100*time.Millisecond
+	if end, ok := p.clockNearEnd(); ok {
+		atEnd = end
+	}
+	if atEnd {
 		if err := p.audioPlayer.SetPosition(0); err != nil {
 			return fmt.Errorf("failed to rewind audio player: %w", err)
 		}
+		p.clockSeek(0)
 	}
 
 	p.audioPlayer.Play()
 	p.status = StatusPlaying
+	p.clockPlay()
 	return nil
 }
 
@@ -161,6 +180,7 @@ func (p *Player) Pause() {
 	if p.audioPlayer != nil && p.status == StatusPlaying {
 		p.audioPlayer.Pause()
 		p.status = StatusPaused
+		p.clockPause()
 	}
 }
 
@@ -182,6 +202,7 @@ func (p *Player) Seek(seconds float64) error {
 	if err := p.audioPlayer.SetPosition(time.Duration(seconds * float64(time.Second))); err != nil {
 		return fmt.Errorf("failed to seek audio player: %w", err)
 	}
+	p.clockSeek(seconds)
 	return nil
 }
 
@@ -197,6 +218,8 @@ func (p *Player) Rewind() error {
 		return fmt.Errorf("failed to rewind audio player: %w", err)
 	}
 	p.status = StatusStopped
+	p.clockPause()
+	p.clockSeek(0)
 	return nil
 }
 
@@ -212,6 +235,7 @@ func (p *Player) Stop() {
 		p.audioFile = nil
 	}
 	p.status = StatusStopped
+	p.clockReset()
 }
 
 // SetOffset sets the position offset in seconds added by GetPosition.
@@ -229,7 +253,9 @@ func (p *Player) GetOffset() float64 {
 // configured offset is added and the result is never negative.
 func (p *Player) GetPosition() float64 {
 	pos := p.offset
-	if p.audioPlayer != nil {
+	if wp, ok := p.clockPosition(); ok && p.audioPlayer != nil {
+		pos += wp
+	} else if p.audioPlayer != nil {
 		pos += p.audioPlayer.Position().Seconds()
 	}
 	if pos < 0 {
