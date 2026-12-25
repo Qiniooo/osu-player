@@ -175,6 +175,23 @@ func (p *Player) Play() error {
 	return nil
 }
 
+// playbackEnded reports whether playback has naturally reached the end:
+// only a Playing player with a known duration at or past that duration.
+func playbackEnded(status PlayStatus, pos, duration time.Duration) bool {
+	return status == StatusPlaying && duration > 0 && pos >= duration
+}
+
+// Update syncs a naturally finished playback to Stopped. Paused at the
+// end is left untouched. The underlying player is not closed.
+func (p *Player) Update() {
+	if p == nil || p.audioPlayer == nil {
+		return
+	}
+	if playbackEnded(p.status, p.audioPlayer.Position(), p.duration) {
+		p.status = StatusStopped
+	}
+}
+
 // Pause pauses playback
 func (p *Player) Pause() {
 	if p.audioPlayer != nil && p.status == StatusPlaying {
