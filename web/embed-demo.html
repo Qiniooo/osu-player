@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>osu!mania Player — embed demo</title>
+<style>
+  body { margin: 0; background: #0c0c16; color: #eee; font-family: system-ui, sans-serif; }
+  header { padding: 10px 16px; }
+  main { display: flex; gap: 12px; padding: 0 16px 16px; flex-wrap: wrap; }
+  iframe { border: 1px solid #445; background: #12121f; }
+  #side { width: 420px; display: flex; flex-direction: column; gap: 8px; }
+  button { background: #2a3a5e; color: #fff; border: 1px solid #445; border-radius: 4px; padding: 4px 10px; cursor: pointer; }
+  pre { background: #161626; padding: 8px; font-size: 12px; white-space: pre-wrap; overflow: auto; max-height: 260px; }
+  #replies { max-height: 320px; color: #9be7ff; }
+</style>
+</head>
+<body>
+<header>
+  <h2 style="margin:4px 0">osu!mania Player — iframe embed demo</h2>
+  <div>The frame below is <code>player.html</code>. Drop a .osz onto it, or send commands from this parent page through <code>postMessage</code>.</div>
+</header>
+<main>
+  <iframe id="osu" src="player.html" width="800" height="600" allow="autoplay"></iframe>
+  <div id="side">
+    <div>
+      <input type="file" id="file" accept=".osz,.osu">
+      <button data-cmd="play">post play</button>
+      <button data-cmd="pause">post pause</button>
+      <button data-cmd="seek">post seek 3s</button>
+      <button data-cmd="game">post mode game</button>
+      <button data-cmd="state">post state</button>
+    </div>
+    <b>Replies from the iframe</b>
+    <pre id="replies"></pre>
+    <b>Embed snippet</b>
+    <pre id="snippet"></pre>
+  </div>
+</main>
+<script>
+const frame = document.getElementById("osu");
+const replies = document.getElementById("replies");
+window.__replies = [];
+const playerOrigin = new URL(frame.getAttribute("src"), location.href).origin;
+function send(m, transfer) { frame.contentWindow.postMessage(m, playerOrigin, transfer || []); }
+document.getElementById("file").onchange = async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const buf = await f.arrayBuffer();
+  send({ type: "load", name: f.name, data: buf }, [buf]);
+};
+for (const b of document.querySelectorAll("button[data-cmd]")) {
+  b.onclick = () => {
+    const c = b.dataset.cmd;
+    if (c === "seek") send({ type: "seek", time: 3 });
+    else if (c === "game") send({ type: "mode", mode: "game" });
+    else send({ type: c });
+  };
+}
+window.addEventListener("message", (e) => {
+  const d = e.data;
+  if (e.origin !== playerOrigin || e.source !== frame.contentWindow) return;
+  if (!d || d.source !== "osu-player") return;
+  window.__replies.push(d);
+  replies.textContent = window.__replies.slice(-12).map((r) => JSON.stringify(r)).join("\n");
+});
+</script>
+<script type="text/plain" id="snippet-src">
+<!-- Cross-origin embedding: add ?allow_origin=<your page origin> to the
+     player URL, e.g. player.html?allow_origin=https://your-site.example
+     The player also accepts its own origin and the embedding page's
+     origin when the browser sends it as the referrer. -->
+<iframe id="osu" src="https://example.com/osu-player/player.html?allow_origin=https://your-site.example" width="800" height="600" allow="autoplay"></iframe>
+<script>
+  const frame = document.getElementById("osu");
+  // Always name the player's origin; do not use "*".
+  const playerOrigin = new URL(frame.src).origin;
+  function send(msg, transfer) {
+    frame.contentWindow.postMessage(msg, playerOrigin, transfer || []);
+  }
+  // Load an .osz (ArrayBuffer, Uint8Array, Blob or base64 string).
+  async function loadOsz(file) {
+    const buf = await file.arrayBuffer();
+    send({ type: "load", name: file.name, data: buf }, [buf]);
+  }
+  send({ type: "play" });
+  send({ type: "pause" });
+  send({ type: "seek", time: 3.0 }); // seconds
+
+  window.addEventListener("message", (e) => {
+    // Check the sender origin and that the sender is the player frame.
+    if (e.origin !== playerOrigin || e.source !== frame.contentWindow) return;
+    if (!e.data || e.data.source !== "osu-player") return;
+    console.log("osu-player reply", e.data);
+  });
+<\/script>
+</script>
+<script>document.getElementById("snippet").textContent = document.getElementById("snippet-src").textContent;</script>
+</body>
+</html>

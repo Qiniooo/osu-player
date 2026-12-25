@@ -35,3 +35,12 @@ go.work
 
 # OSZ file (too large, user provides their own)
 *.osz
+
+# Build artifacts
+web/osu-player.wasm
+web/osu-player.wasm.gz
+web/osu-player.wasm.br
+osu-player
+osu-player-linux-amd64
+osu-player-windows-amd64.exe
+settings.json

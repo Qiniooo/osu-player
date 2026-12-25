@@ -3,6 +3,7 @@ package osu
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -15,9 +16,24 @@ func ParseBeatmapFile(filepath string) (*Beatmap, error) {
 		return nil, fmt.Errorf("failed to open beatmap file: %w", err)
 	}
 	defer file.Close()
+	return ParseBeatmap(file)
+}
 
-	beatmap := &Beatmap{}
-	scanner := bufio.NewScanner(file)
+// ParseBeatmap parses .osu content from r. It never panics: an internal
+// panic is converted into an error.
+func ParseBeatmap(r io.Reader) (beatmap *Beatmap, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			beatmap = nil
+			err = fmt.Errorf("internal parser error: %v", rec)
+		}
+	}()
+	if r == nil {
+		return nil, fmt.Errorf("nil beatmap reader")
+	}
+
+	beatmap = &Beatmap{}
+	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	var currentSection string
 	firstLine := true
